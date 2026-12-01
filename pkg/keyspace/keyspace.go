@@ -260,7 +260,13 @@ func (manager *Manager) initReserveKeyspace(id uint32, name string) error {
 
 // UpdateConfig update keyspace manager's config.
 func (manager *Manager) UpdateConfig(cfg Config) {
+	// Apply saved settings under the same lock as leader startup and shutdown.
+	manager.freeIDLifecycleMu.Lock()
 	manager.config = cfg
+	if err := manager.updateFreeIDServiceLocked(); err != nil {
+		log.Error("failed to update keyspace ID reclamation service", zap.Error(err))
+	}
+	manager.freeIDLifecycleMu.Unlock()
 	if manager.mgm != nil {
 		manager.mgm.updateGroups(cfg.GetMetaServiceGroups())
 	}

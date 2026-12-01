@@ -53,6 +53,12 @@ func TestKeyspaceReclaimAPI(t *testing.T) {
 			leader := cluster.GetLeaderServer()
 			require.NoError(t, leader.BootstrapCluster())
 			manager := leader.GetKeyspaceManager()
+			if enabled {
+				testutil.Eventually(require.New(t), func() bool {
+					_, err := manager.RequestKeyspaceReclaim(ctx, 511)
+					return err == nil
+				})
+			}
 			ids := make([]uint32, 0, 2)
 			for _, name := range []string{"deleted-a", "deleted-b"} {
 				meta, err := manager.CreateKeyspace(&keyspace.CreateKeyspaceRequest{Name: name, CreateTime: 1})
@@ -127,16 +133,24 @@ func TestKeyspaceReclaimDynamicConfigAPI(t *testing.T) {
 				status := http.StatusServiceUnavailable
 				if enabled {
 					status = http.StatusOK
+					testutil.Eventually(re, func() bool {
+						_, err := leader.GetKeyspaceManager().RequestKeyspaceReclaim(t.Context(), 511)
+						return err == nil
+					})
 				}
 				post("/pd/api/v2/keyspaces/id/511/reclaim", nil, status)
 				re.Equal(enabled, leader.GetServer().GetKeyspaceConfig().EnableIDReclaim)
 			}
 			check(false)
+			fp := "github.com/tikv/pd/server/config/persistFail"
+			re.NoError(failpoint.Enable(fp, "return(true)"))
+			set("enable-id-reclaim", true, http.StatusBadRequest)
+			re.NoError(failpoint.Disable(fp))
+			check(false)
 			set("enable-id-reclaim", true, http.StatusOK)
 			check(true)
 			set("id-reclaim-rate-limit", 0, http.StatusBadRequest)
 			set("id-reclaim-rate-limit", 17, http.StatusOK)
-			fp := "github.com/tikv/pd/server/config/persistFail"
 			re.NoError(failpoint.Enable(fp, "return(true)"))
 			set("enable-id-reclaim", false, http.StatusBadRequest)
 			re.NoError(failpoint.Disable(fp))

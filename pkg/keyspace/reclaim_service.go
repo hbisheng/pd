@@ -17,12 +17,15 @@ package keyspace
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.uber.org/zap"
 	"golang.org/x/time/rate"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/log"
 
 	mcsconstant "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/storage/kv"
@@ -46,6 +49,7 @@ type freeIDService struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	done    chan struct{}
+	ready   atomic.Bool
 	bitmap  *freeIDBitmap
 	limiter *rate.Limiter
 }
@@ -72,25 +76,17 @@ func (manager *Manager) StartFreeIDService(backend kv.Base, leaderKey, leaderVal
 	manager.stopFreeIDServiceLocked()
 	store, _ := backend.(freeIDBitmapStore)
 	manager.freeIDStore = &freeIDLeaderStore{freeIDBitmapStore: store, leaderKey: leaderKey, leaderValue: leaderValue}
-	if err := manager.updateFreeIDServiceLocked(manager.config, func() error { return nil }); err != nil {
+	if err := manager.updateFreeIDServiceLocked(); err != nil {
 		manager.freeIDStore = nil
 		return err
 	}
 	return nil
 }
 
-// UpdateFreeIDService applies validated config after persist succeeds. It shares
-// the lifecycle lock with leader startup/shutdown, so a config update cannot
-// restart a service after leadership ends. Initialization errors leave the old
-// config and service intact; a failed persist starts no loader or requests.
-func (manager *Manager) UpdateFreeIDService(cfg Config, persist func() error) error {
-	manager.freeIDLifecycleMu.Lock()
-	defer manager.freeIDLifecycleMu.Unlock()
-	return manager.updateFreeIDServiceLocked(cfg, persist)
-}
-
-func (manager *Manager) updateFreeIDServiceLocked(cfg Config, persist func() error) error {
-	reclaim, ok := cfg.(idReclaimConfig)
+// updateFreeIDServiceLocked applies the effective config. Configuration saving
+// stays in the server's existing path; bitmap IO runs in the background worker.
+func (manager *Manager) updateFreeIDServiceLocked() error {
+	reclaim, ok := manager.config.(idReclaimConfig)
 	enabled := ok && reclaim.IsIDReclaimEnabled()
 	service := manager.freeIDs.Load()
 	start := enabled && service == nil && manager.freeIDStore != nil
@@ -102,13 +98,9 @@ func (manager *Manager) updateFreeIDServiceLocked(cfg Config, persist func() err
 		if store.freeIDBitmapStore == nil || store.leaderKey == "" || store.leaderValue == "" {
 			return errors.New("keyspace ID reclamation requires revision-aware storage and a leader identity")
 		}
-		// Prepare before saving config, but publish only after it is saved.
 		// Production uses a fixed 64-byte layout; changing it requires a migration.
 		bitmap, err := newFreeIDBitmap(store, keyspaceFreePrefix(), defaultFreeIDBucketBytes)
 		if err != nil {
-			return err
-		}
-		if err = bitmap.initialize(manager.ctx); err != nil {
 			return err
 		}
 		ctx, cancel := context.WithCancel(manager.ctx)
@@ -117,24 +109,38 @@ func (manager *Manager) updateFreeIDServiceLocked(cfg Config, persist func() err
 			limiter: rate.NewLimiter(rate.Limit(reclaim.GetIDReclaimRateLimit()), 1),
 		}
 	}
-	if err := persist(); err != nil {
-		if start {
-			service.cancel()
-		}
-		return err
-	}
 	if !enabled {
 		manager.stopFreeIDServiceLocked()
 	} else if start {
 		manager.freeIDs.Store(service)
-		go func() {
-			defer close(service.done)
-			_ = service.bitmap.runLoader(service.ctx, freeIDLoadPageBuckets, freeIDLoadInterval)
-		}()
+		go service.run()
 	} else if service != nil {
 		service.limiter.SetLimit(rate.Limit(reclaim.GetIDReclaimRateLimit()))
 	}
 	return nil
+}
+
+// run initializes the bitmap before admitting requests. Storage failures are
+// retried once per loader interval; disabling the service cancels both phases.
+func (s *freeIDService) run() {
+	defer close(s.done)
+	ticker := time.NewTicker(freeIDLoadInterval)
+	defer ticker.Stop()
+	for s.ctx.Err() == nil {
+		if err := s.bitmap.initialize(s.ctx); err == nil {
+			ticker.Stop()
+			s.ready.Store(true)
+			_ = s.bitmap.runLoader(s.ctx, freeIDLoadPageBuckets, freeIDLoadInterval)
+			return
+		} else if s.ctx.Err() == nil {
+			log.Warn("failed to initialize keyspace ID reclamation bitmap", zap.Error(err))
+		}
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // StopFreeIDService cancels and joins the loader before a new leader cache is installed.
@@ -161,6 +167,9 @@ func (manager *Manager) RequestKeyspaceReclaim(ctx context.Context, id uint32) (
 	if service == nil || service.ctx.Err() != nil {
 		return false, errors.New("keyspace ID reclamation is disabled")
 	}
+	if !service.ready.Load() {
+		return false, errors.New("keyspace ID reclamation is initializing")
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(service.ctx, cancel)
 	defer func() { stop(); cancel() }()
@@ -176,6 +185,9 @@ func (manager *Manager) rejectFreeID(txn kv.Txn, id uint32) error {
 	service := manager.freeIDs.Load()
 	if service == nil {
 		return nil
+	}
+	if !service.ready.Load() {
+		return errors.New("keyspace ID reclamation is initializing")
 	}
 	width := uint32(service.bitmap.bucketBytes * 8)
 	value, err := txn.Load(service.bitmap.bucketKey(id / width))

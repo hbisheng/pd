@@ -16,7 +16,7 @@ package keyspace
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +30,7 @@ import (
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
+	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 	"github.com/tikv/pd/server/config"
 )
@@ -51,6 +52,7 @@ func newReclaimServiceFixture(t *testing.T) (*Manager, *mockcluster.Cluster, kv.
 	require.NoError(t, store.Save(reclaimTestLeaderKey, "leader"))
 	require.NoError(t, m.StartFreeIDService(store.Base, reclaimTestLeaderKey, "leader"))
 	t.Cleanup(m.StopFreeIDService)
+	testutil.Eventually(require.New(t), m.freeIDs.Load().ready.Load)
 	return m, cluster, store.Base
 }
 
@@ -124,6 +126,7 @@ func TestReclaimServiceRejectsOldLeader(t *testing.T) {
 	m.StopFreeIDService()
 	require.Error(t, old.ctx.Err())
 	require.NoError(t, m.StartFreeIDService(backend, reclaimTestLeaderKey, "next-leader"))
+	testutil.Eventually(require.New(t), m.freeIDs.Load().ready.Load)
 	reclaimed, err = m.RequestKeyspaceReclaim(m.ctx, 42)
 	require.NoError(t, err)
 	require.True(t, reclaimed)
@@ -177,25 +180,14 @@ func TestReclaimServiceDynamicConfig(t *testing.T) {
 	initial := m.freeIDs.Load()
 	cfg := m.config.(*config.KeyspaceConfig).Clone()
 	cfg.IDReclaimRateLimit = 17
-	save := func() error { return nil }
-	require.NoError(t, m.UpdateFreeIDService(cfg, save))
+	m.UpdateConfig(cfg)
 	require.Same(t, initial, m.freeIDs.Load(), "changing the rate must preserve the limiter and cache")
 	require.Equal(t, rate.Limit(17), initial.limiter.Limit())
 	require.Equal(t, 1, initial.limiter.Burst())
 
-	// Persistence failures leave the running service and its limiter untouched.
-	failed := errors.New("save failed")
-	for _, enabled := range []bool{true, false} {
-		next := cfg.Clone()
-		next.EnableIDReclaim = enabled
-		next.IDReclaimRateLimit = 23
-		require.ErrorIs(t, m.UpdateFreeIDService(next, func() error { return failed }), failed)
-		require.Same(t, initial, m.freeIDs.Load())
-		require.NoError(t, initial.ctx.Err())
-		require.Equal(t, rate.Limit(17), initial.limiter.Limit())
-	}
+	cfg = cfg.Clone()
 	cfg.EnableIDReclaim = false
-	require.NoError(t, m.UpdateFreeIDService(cfg, save))
+	m.UpdateConfig(cfg)
 	require.Nil(t, m.freeIDs.Load())
 	require.ErrorIs(t, initial.ctx.Err(), context.Canceled)
 	select {
@@ -207,34 +199,66 @@ func TestReclaimServiceDynamicConfig(t *testing.T) {
 	_, err := m.RequestKeyspaceReclaim(m.ctx, 42)
 	require.ErrorContains(t, err, "disabled")
 
-	// A prepared service cannot accept requests before the config is saved.
+	cfg = cfg.Clone()
 	cfg.EnableIDReclaim = true
-	require.ErrorIs(t, m.UpdateFreeIDService(cfg, func() error {
-		require.Nil(t, m.freeIDs.Load())
-		return failed
-	}), failed)
-	require.Nil(t, m.freeIDs.Load())
-	require.NoError(t, m.UpdateFreeIDService(cfg, save))
+	m.UpdateConfig(cfg)
+	testutil.Eventually(require.New(t), m.freeIDs.Load().ready.Load)
 	require.NotSame(t, initial, m.freeIDs.Load())
 	require.Equal(t, rate.Limit(17), m.freeIDs.Load().limiter.Limit())
 	require.Equal(t, 1, m.freeIDs.Load().limiter.Burst())
 
 	// A config update after step-down must not recreate a leader-local service.
 	m.StopFreeIDService()
-	require.NoError(t, m.UpdateFreeIDService(cfg, save))
+	m.UpdateConfig(cfg)
 	require.Nil(t, m.freeIDs.Load())
 }
 
-func TestReclaimServiceInitializationFailureKeepsConfig(t *testing.T) {
-	m, _, backend := newReclaimServiceFixture(t)
-	cfg := m.config.(*config.KeyspaceConfig).Clone()
-	cfg.EnableIDReclaim = false
-	require.NoError(t, m.UpdateFreeIDService(cfg, func() error { return nil }))
-	require.NoError(t, backend.Save(keyspaceFreePrefix()+"layout", "invalid"))
-	cfg.EnableIDReclaim = true
-	saved := false
-	err := m.UpdateFreeIDService(cfg, func() error { saved = true; return nil })
-	require.ErrorContains(t, err, "layout differs")
-	require.False(t, saved)
-	require.Nil(t, m.freeIDs.Load())
+func TestReclaimServiceInitializationRetryAndStop(t *testing.T) {
+	for _, recover := range []bool{true, false} {
+		t.Run(fmt.Sprintf("recover=%t", recover), func(t *testing.T) {
+			m, _, backend := newReclaimServiceFixture(t)
+			cfg := m.config.(*config.KeyspaceConfig).Clone()
+			cfg.EnableIDReclaim = false
+			m.UpdateConfig(cfg)
+			require.NoError(t, backend.Save(keyspaceFreePrefix()+"layout", "invalid"))
+			attempted := make(chan struct{}, 1)
+			m.freeIDStore.freeIDBitmapStore = &bitmapTestStore{
+				freeIDBitmapStore: m.freeIDStore.freeIDBitmapStore,
+				afterRead: func() {
+					select {
+					case attempted <- struct{}{}:
+					default:
+					}
+				},
+			}
+			cfg = cfg.Clone()
+			cfg.EnableIDReclaim = true
+			m.UpdateConfig(cfg)
+			service := m.freeIDs.Load()
+			select {
+			case <-attempted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("initialization did not run")
+			}
+			require.False(t, service.ready.Load())
+			require.ErrorContains(t, m.rejectFreeID(nil, 42), "initializing")
+			_, err := m.RequestKeyspaceReclaim(m.ctx, 42)
+			require.ErrorContains(t, err, "initializing")
+			if recover {
+				// The same worker retries initialization; no config update is needed.
+				require.NoError(t, backend.Save(keyspaceFreePrefix()+"layout", "v1:64"))
+				testutil.Eventually(require.New(t), service.ready.Load)
+			}
+			cfg = cfg.Clone()
+			cfg.EnableIDReclaim = false
+			m.UpdateConfig(cfg)
+			require.Nil(t, m.freeIDs.Load())
+			require.ErrorIs(t, service.ctx.Err(), context.Canceled)
+			select {
+			case <-service.done:
+			default:
+				t.Fatal("disabling must join initialization and loading")
+			}
+		})
+	}
 }

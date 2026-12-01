@@ -52,6 +52,16 @@ func (s *bitmapTestStore) CreateRawTxnWithContext(ctx context.Context) kv.RawTxn
 	return &bitmapTestTxn{RawTxn: s.freeIDBitmapStore.CreateRawTxnWithContext(ctx), store: s}
 }
 
+func (txn *bitmapTestTxn) If(conditions ...kv.RawTxnCondition) kv.RawTxn {
+	txn.RawTxn = txn.RawTxn.If(conditions...)
+	return txn
+}
+
+func (txn *bitmapTestTxn) Else(ops ...kv.RawTxnOp) kv.RawTxn {
+	txn.RawTxn = txn.RawTxn.Else(ops...)
+	return txn
+}
+
 func (txn *bitmapTestTxn) Then(ops ...kv.RawTxnOp) kv.RawTxn {
 	txn.RawTxn = txn.RawTxn.Then(ops...)
 	txn.store.lastRead = ops

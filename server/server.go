@@ -1291,21 +1291,15 @@ func (s *Server) setKeyspaceConfigInner(oldCfg, newCfg *config.KeyspaceConfig, u
 		return err
 	}
 
-	// Keep service changes behind the existing persistence/rollback path.
-	if err := s.keyspaceManager.UpdateFreeIDService(newCfg, func() error {
-		if !s.persistOptions.CASKeyspaceConfig(oldCfg, newCfg) {
-			return errors.New("update keyspace config failed, because the keyspace config has been changed by other process, please retry")
-		}
-		if err := s.persistOptions.Persist(s.storage); err != nil {
-			s.persistOptions.SetKeyspaceConfig(oldCfg)
-			log.Error("failed to update keyspace config",
-				zap.Reflect("new", newCfg),
-				zap.Reflect("old", oldCfg),
-				errs.ZapError(err))
-			return err
-		}
-		return nil
-	}); err != nil {
+	if !s.persistOptions.CASKeyspaceConfig(oldCfg, newCfg) {
+		return errors.New("update keyspace config failed, because the keyspace config has been changed by other process, please retry")
+	}
+	if err := s.persistOptions.Persist(s.storage); err != nil {
+		s.persistOptions.SetKeyspaceConfig(oldCfg)
+		log.Error("failed to update keyspace config",
+			zap.Reflect("new", newCfg),
+			zap.Reflect("old", oldCfg),
+			errs.ZapError(err))
 		return err
 	}
 	if updateKeyspaceManager {
@@ -2322,7 +2316,8 @@ func (s *Server) loadKeyspaceConfig() {
 	if s.keyspaceManager == nil {
 		return
 	}
-	s.keyspaceManager.UpdateConfig(s.persistOptions.GetKeyspaceConfig())
+	cfg := s.persistOptions.GetKeyspaceConfig()
+	s.keyspaceManager.UpdateConfig(cfg)
 }
 
 func (s *Server) loadRateLimitConfig() {
