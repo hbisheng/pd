@@ -52,7 +52,7 @@ func newReclaimServiceFixture(t *testing.T) (*Manager, *mockcluster.Cluster, kv.
 	require.NoError(t, store.Save(reclaimTestLeaderKey, "leader"))
 	require.NoError(t, m.StartFreeIDService(store.Base, reclaimTestLeaderKey, "leader"))
 	t.Cleanup(m.StopFreeIDService)
-	testutil.Eventually(require.New(t), m.freeIDs.Load().ready.Load)
+	testutil.Eventually(require.New(t), m.freeIDService.Load().ready.Load)
 	return m, cluster, store.Base
 }
 
@@ -74,7 +74,7 @@ func TestIDReclaimDisabledHasNoStorageEffects(t *testing.T) {
 	m, _, _, _ := newReclaimFixture(t)
 	m.config = &config.KeyspaceConfig{}
 	require.NoError(t, m.StartFreeIDService(nil, "", ""))
-	require.Nil(t, m.freeIDs.Load())
+	require.Nil(t, m.freeIDService.Load())
 	_, err := m.RequestKeyspaceReclaim(m.ctx, 42)
 	require.ErrorContains(t, err, "disabled")
 	// Explicit-ID checks add no storage reads when reclamation is off.
@@ -101,7 +101,7 @@ func TestReclaimServiceKeepsCreateOnIncreasingAllocator(t *testing.T) {
 	meta, err := m.CreateKeyspace(&CreateKeyspaceRequest{Name: "after-reclaim", CreateTime: 10})
 	require.NoError(t, err)
 	require.Equal(t, uint32(1), meta.GetId())
-	id, free := m.freeIDs.Load().bitmap.candidates().Next()
+	id, free := m.freeIDService.Load().bitmap.candidates().Next()
 	require.True(t, free)
 	require.Equal(t, uint32(42), id)
 	// Explicit-ID Create must leave the free pool to its allocator.
@@ -122,11 +122,11 @@ func TestReclaimServiceRejectsOldLeader(t *testing.T) {
 	meta, _, err := m.store.LoadKeyspaceMetaWithRevision(m.ctx, 42)
 	require.NoError(t, err)
 	require.NotNil(t, meta)
-	old := m.freeIDs.Load()
+	old := m.freeIDService.Load()
 	m.StopFreeIDService()
 	require.Error(t, old.ctx.Err())
 	require.NoError(t, m.StartFreeIDService(backend, reclaimTestLeaderKey, "next-leader"))
-	testutil.Eventually(require.New(t), m.freeIDs.Load().ready.Load)
+	testutil.Eventually(require.New(t), m.freeIDService.Load().ready.Load)
 	reclaimed, err = m.RequestKeyspaceReclaim(m.ctx, 42)
 	require.NoError(t, err)
 	require.True(t, reclaimed)
@@ -177,18 +177,18 @@ func TestReclaimServiceChecksFreeBitsOnlyForExplicitIDs(t *testing.T) {
 
 func TestReclaimServiceDynamicConfig(t *testing.T) {
 	m, _, _ := newReclaimServiceFixture(t)
-	initial := m.freeIDs.Load()
+	initial := m.freeIDService.Load()
 	cfg := m.config.(*config.KeyspaceConfig).Clone()
 	cfg.IDReclaimRateLimit = 17
 	m.UpdateConfig(cfg)
-	require.Same(t, initial, m.freeIDs.Load(), "changing the rate must preserve the limiter and cache")
+	require.Same(t, initial, m.freeIDService.Load(), "changing the rate must preserve the limiter and cache")
 	require.Equal(t, rate.Limit(17), initial.limiter.Limit())
 	require.Equal(t, 1, initial.limiter.Burst())
 
 	cfg = cfg.Clone()
 	cfg.EnableIDReclaim = false
 	m.UpdateConfig(cfg)
-	require.Nil(t, m.freeIDs.Load())
+	require.Nil(t, m.freeIDService.Load())
 	require.ErrorIs(t, initial.ctx.Err(), context.Canceled)
 	select {
 	case <-initial.done:
@@ -202,15 +202,15 @@ func TestReclaimServiceDynamicConfig(t *testing.T) {
 	cfg = cfg.Clone()
 	cfg.EnableIDReclaim = true
 	m.UpdateConfig(cfg)
-	testutil.Eventually(require.New(t), m.freeIDs.Load().ready.Load)
-	require.NotSame(t, initial, m.freeIDs.Load())
-	require.Equal(t, rate.Limit(17), m.freeIDs.Load().limiter.Limit())
-	require.Equal(t, 1, m.freeIDs.Load().limiter.Burst())
+	testutil.Eventually(require.New(t), m.freeIDService.Load().ready.Load)
+	require.NotSame(t, initial, m.freeIDService.Load())
+	require.Equal(t, rate.Limit(17), m.freeIDService.Load().limiter.Limit())
+	require.Equal(t, 1, m.freeIDService.Load().limiter.Burst())
 
 	// A config update after step-down must not recreate a leader-local service.
 	m.StopFreeIDService()
 	m.UpdateConfig(cfg)
-	require.Nil(t, m.freeIDs.Load())
+	require.Nil(t, m.freeIDService.Load())
 }
 
 func TestReclaimServiceInitializationRetryAndStop(t *testing.T) {
@@ -234,7 +234,7 @@ func TestReclaimServiceInitializationRetryAndStop(t *testing.T) {
 			cfg = cfg.Clone()
 			cfg.EnableIDReclaim = true
 			m.UpdateConfig(cfg)
-			service := m.freeIDs.Load()
+			service := m.freeIDService.Load()
 			select {
 			case <-attempted:
 			case <-time.After(5 * time.Second):
@@ -252,7 +252,7 @@ func TestReclaimServiceInitializationRetryAndStop(t *testing.T) {
 			cfg = cfg.Clone()
 			cfg.EnableIDReclaim = false
 			m.UpdateConfig(cfg)
-			require.Nil(t, m.freeIDs.Load())
+			require.Nil(t, m.freeIDService.Load())
 			require.ErrorIs(t, service.ctx.Err(), context.Canceled)
 			select {
 			case <-service.done:

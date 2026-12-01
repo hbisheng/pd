@@ -88,7 +88,7 @@ func (manager *Manager) StartFreeIDService(backend kv.Base, leaderKey, leaderVal
 func (manager *Manager) updateFreeIDServiceLocked() error {
 	reclaim, ok := manager.config.(idReclaimConfig)
 	enabled := ok && reclaim.IsIDReclaimEnabled()
-	service := manager.freeIDs.Load()
+	service := manager.freeIDService.Load()
 	start := enabled && service == nil && manager.freeIDStore != nil
 	if start {
 		if cluster, ok := manager.cluster.(interface{ IsServiceIndependent(string) bool }); ok && cluster.IsServiceIndependent(mcsconstant.SchedulingServiceName) {
@@ -112,7 +112,7 @@ func (manager *Manager) updateFreeIDServiceLocked() error {
 	if !enabled {
 		manager.stopFreeIDServiceLocked()
 	} else if start {
-		manager.freeIDs.Store(service)
+		manager.freeIDService.Store(service)
 		go service.run()
 	} else if service != nil {
 		service.limiter.SetLimit(rate.Limit(reclaim.GetIDReclaimRateLimit()))
@@ -152,7 +152,7 @@ func (manager *Manager) StopFreeIDService() {
 }
 
 func (manager *Manager) stopFreeIDServiceLocked() {
-	if service := manager.freeIDs.Swap(nil); service != nil {
+	if service := manager.freeIDService.Swap(nil); service != nil {
 		service.cancel()
 		<-service.done
 	}
@@ -163,7 +163,7 @@ func (manager *Manager) stopFreeIDServiceLocked() {
 // including deferred or failed reclamations. It returns true when the old metadata is
 // removed and the ID is persisted as free; false means the request made no change.
 func (manager *Manager) RequestKeyspaceReclaim(ctx context.Context, id uint32) (bool, error) {
-	service := manager.freeIDs.Load()
+	service := manager.freeIDService.Load()
 	if service == nil || service.ctx.Err() != nil {
 		return false, errors.New("keyspace ID reclamation is disabled")
 	}
@@ -182,7 +182,7 @@ func (manager *Manager) RequestKeyspaceReclaim(ctx context.Context, id uint32) (
 // rejectFreeID prevents explicit-ID Create from bypassing the bitmap claim.
 // It is inactive when the service is disabled; the read joins the metadata txn.
 func (manager *Manager) rejectFreeID(txn kv.Txn, id uint32) error {
-	service := manager.freeIDs.Load()
+	service := manager.freeIDService.Load()
 	if service == nil {
 		return nil
 	}

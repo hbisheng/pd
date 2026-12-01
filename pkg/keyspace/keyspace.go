@@ -113,7 +113,7 @@ type Manager struct {
 	keyspaceStateLookup  sync.Map // store as ID(uint32) -> state(keyspacepb.KeyspaceState)
 	cache                *Cache
 	gcBarrierInvalidator atomic.Pointer[func(uint32)]
-	freeIDs              atomic.Pointer[freeIDService]
+	freeIDService        atomic.Pointer[freeIDService]
 	freeIDLifecycleMu    sync.Mutex
 	freeIDStore          *freeIDLeaderStore // Protected by freeIDLifecycleMu; nil outside leadership.
 }
