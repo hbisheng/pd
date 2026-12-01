@@ -32,7 +32,7 @@ import (
 // Load small numeric ranges at a fixed pace to limit background etcd reads.
 const (
 	freeIDLoadPageBuckets = 64
-	freeIDLoadInterval    = 100 * time.Millisecond
+	freeIDLoadInterval    = time.Second
 )
 
 type idReclaimConfig interface {
