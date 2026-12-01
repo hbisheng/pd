@@ -257,7 +257,7 @@ const (
 
 	defaultWaitRegionSplitTimeout   = 30 * time.Second
 	defaultCheckRegionSplitInterval = 50 * time.Millisecond
-	defaultIDReclaimRateLimit       = 100
+	defaultIDReclaimRateLimit       = 10
 	minCheckRegionSplitInterval     = 1 * time.Millisecond
 	maxCheckRegionSplitInterval     = 100 * time.Millisecond
 
@@ -947,7 +947,7 @@ type KeyspaceConfig struct {
 	// CheckRegionSplitInterval indicates the interval to check whether the region split is complete
 	CheckRegionSplitInterval typeutil.Duration `toml:"check-region-split-interval" json:"check-region-split-interval"`
 	// EnableIDReclaim allows external requests to reclaim deleted keyspace IDs.
-	// It does not enable reuse during Create. Changes require a PD restart.
+	// It does not enable reuse during Create. It can be changed dynamically.
 	EnableIDReclaim bool `toml:"enable-id-reclaim" json:"enable-id-reclaim"`
 	// IDReclaimRateLimit limits reclamation attempts per second, including deferred
 	// and failed requests. It must be positive when reclamation is enabled.

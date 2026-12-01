@@ -63,43 +63,77 @@ func (s *freeIDLeaderStore) RunInTxnWithConditions(ctx context.Context, conditio
 
 func keyspaceFreePrefix() string { return fmt.Sprintf("/pd/%d/keyspaces/free/", keypath.ClusterID()) }
 
-// StartFreeIDService starts the leader-local bitmap loader and reclamation limiter.
-// When reclamation is disabled, it returns without accessing storage or starting
-// a goroutine. Call StopFreeIDService when leadership ends.
+// StartFreeIDService installs this leader's storage and applies the current config.
+// Disabled reclamation performs no bitmap IO and starts no loader.
+// Call StopFreeIDService when leadership ends.
 func (manager *Manager) StartFreeIDService(backend kv.Base, leaderKey, leaderValue string) error {
 	manager.freeIDLifecycleMu.Lock()
 	defer manager.freeIDLifecycleMu.Unlock()
 	manager.stopFreeIDServiceLocked()
-	cfg, ok := manager.config.(idReclaimConfig)
-	if !ok || !cfg.IsIDReclaimEnabled() {
-		return nil
-	}
-	if cluster, ok := manager.cluster.(interface{ IsServiceIndependent(string) bool }); ok && cluster.IsServiceIndependent(mcsconstant.SchedulingServiceName) {
-		return errors.New("keyspace ID reclamation requires integrated scheduling")
-	}
-	store, ok := backend.(freeIDBitmapStore)
-	if !ok || leaderKey == "" || leaderValue == "" {
-		return errors.New("keyspace ID reclamation requires revision-aware storage and a leader identity")
-	}
-	guarded := &freeIDLeaderStore{freeIDBitmapStore: store, leaderKey: leaderKey, leaderValue: leaderValue}
-	// Production uses a fixed 64-byte layout; changing it requires a migration.
-	bitmap, err := newFreeIDBitmap(guarded, keyspaceFreePrefix(), defaultFreeIDBucketBytes)
-	if err != nil {
+	store, _ := backend.(freeIDBitmapStore)
+	manager.freeIDStore = &freeIDLeaderStore{freeIDBitmapStore: store, leaderKey: leaderKey, leaderValue: leaderValue}
+	if err := manager.updateFreeIDServiceLocked(manager.config, func() error { return nil }); err != nil {
+		manager.freeIDStore = nil
 		return err
 	}
-	if err = bitmap.initialize(manager.ctx); err != nil {
+	return nil
+}
+
+// UpdateFreeIDService applies validated config after persist succeeds. It shares
+// the lifecycle lock with leader startup/shutdown, so a config update cannot
+// restart a service after leadership ends. Initialization errors leave the old
+// config and service intact; a failed persist starts no loader or requests.
+func (manager *Manager) UpdateFreeIDService(cfg Config, persist func() error) error {
+	manager.freeIDLifecycleMu.Lock()
+	defer manager.freeIDLifecycleMu.Unlock()
+	return manager.updateFreeIDServiceLocked(cfg, persist)
+}
+
+func (manager *Manager) updateFreeIDServiceLocked(cfg Config, persist func() error) error {
+	reclaim, ok := cfg.(idReclaimConfig)
+	enabled := ok && reclaim.IsIDReclaimEnabled()
+	service := manager.freeIDs.Load()
+	start := enabled && service == nil && manager.freeIDStore != nil
+	if start {
+		if cluster, ok := manager.cluster.(interface{ IsServiceIndependent(string) bool }); ok && cluster.IsServiceIndependent(mcsconstant.SchedulingServiceName) {
+			return errors.New("keyspace ID reclamation requires integrated scheduling")
+		}
+		store := manager.freeIDStore
+		if store.freeIDBitmapStore == nil || store.leaderKey == "" || store.leaderValue == "" {
+			return errors.New("keyspace ID reclamation requires revision-aware storage and a leader identity")
+		}
+		// Prepare before saving config, but publish only after it is saved.
+		// Production uses a fixed 64-byte layout; changing it requires a migration.
+		bitmap, err := newFreeIDBitmap(store, keyspaceFreePrefix(), defaultFreeIDBucketBytes)
+		if err != nil {
+			return err
+		}
+		if err = bitmap.initialize(manager.ctx); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithCancel(manager.ctx)
+		service = &freeIDService{
+			ctx: ctx, cancel: cancel, done: make(chan struct{}), bitmap: bitmap,
+			limiter: rate.NewLimiter(rate.Limit(reclaim.GetIDReclaimRateLimit()), 1),
+		}
+	}
+	if err := persist(); err != nil {
+		if start {
+			service.cancel()
+		}
 		return err
 	}
-	ctx, cancel := context.WithCancel(manager.ctx)
-	service := &freeIDService{
-		ctx: ctx, cancel: cancel, done: make(chan struct{}), bitmap: bitmap,
-		limiter: rate.NewLimiter(rate.Limit(cfg.GetIDReclaimRateLimit()), 1),
+	if !enabled {
+		manager.stopFreeIDServiceLocked()
+	} else if start {
+		manager.freeIDs.Store(service)
+		go func() {
+			defer close(service.done)
+			_ = service.bitmap.runLoader(service.ctx, freeIDLoadPageBuckets, freeIDLoadInterval)
+		}()
+	} else if service != nil {
+		service.limiter.SetLimit(rate.Limit(reclaim.GetIDReclaimRateLimit()))
 	}
-	manager.freeIDs.Store(service)
-	go func() {
-		defer close(service.done)
-		_ = bitmap.runLoader(ctx, freeIDLoadPageBuckets, freeIDLoadInterval)
-	}()
 	return nil
 }
 
@@ -107,6 +141,7 @@ func (manager *Manager) StartFreeIDService(backend kv.Base, leaderKey, leaderVal
 func (manager *Manager) StopFreeIDService() {
 	manager.freeIDLifecycleMu.Lock()
 	defer manager.freeIDLifecycleMu.Unlock()
+	manager.freeIDStore = nil
 	manager.stopFreeIDServiceLocked()
 }
 
@@ -118,7 +153,7 @@ func (manager *Manager) stopFreeIDServiceLocked() {
 }
 
 // RequestKeyspaceReclaim handles an external reclamation request after checking
-// the startup switch and rate limit. Every admitted attempt consumes a token,
+// the dynamic switch and rate limit. Every admitted attempt consumes a token,
 // including deferred or failed reclamations. It returns true when the old metadata is
 // removed and the ID is persisted as free; false means the request made no change.
 func (manager *Manager) RequestKeyspaceReclaim(ctx context.Context, id uint32) (bool, error) {

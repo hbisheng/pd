@@ -15,8 +15,10 @@
 package handlers
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"testing"
 	"time"
@@ -29,6 +31,7 @@ import (
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/keyspace"
+	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
 )
@@ -87,6 +90,84 @@ func TestKeyspaceReclaimAPI(t *testing.T) {
 			require.Error(t, err)
 			_, err = manager.LoadKeyspace("deleted-b")
 			require.NoError(t, err)
+		})
+	}
+}
+
+func TestKeyspaceReclaimDynamicConfigAPI(t *testing.T) {
+	for _, members := range []int{1, 3} {
+		t.Run(fmt.Sprintf("members=%d", members), func(t *testing.T) {
+			re := require.New(t)
+			cluster, err := tests.NewTestCluster(t.Context(), members)
+			re.NoError(err)
+			defer cluster.Destroy()
+			re.NoError(cluster.RunInitialServers())
+			re.NotEmpty(cluster.WaitLeader())
+			leader := cluster.GetLeaderServer()
+			re.NoError(leader.BootstrapCluster())
+			client := &http.Client{Timeout: 10 * time.Second}
+			post := func(path string, body []byte, status int) {
+				t.Helper()
+				resp, err := client.Post(leader.GetAddr()+path, "application/json", bytes.NewReader(body))
+				re.NoError(err)
+				content, err := io.ReadAll(resp.Body)
+				re.NoError(resp.Body.Close())
+				re.NoError(err)
+				re.Equal(status, resp.StatusCode, string(content))
+			}
+			set := func(name string, value any, status int) {
+				t.Helper()
+				body, err := json.Marshal(map[string]any{"keyspace." + name: value})
+				re.NoError(err)
+				post("/pd/api/v1/config", body, status)
+			}
+			// A bucket-end ID exercises admission without needing a Region layout.
+			check := func(enabled bool) {
+				t.Helper()
+				status := http.StatusServiceUnavailable
+				if enabled {
+					status = http.StatusOK
+				}
+				post("/pd/api/v2/keyspaces/id/511/reclaim", nil, status)
+				re.Equal(enabled, leader.GetServer().GetKeyspaceConfig().EnableIDReclaim)
+			}
+			check(false)
+			set("enable-id-reclaim", true, http.StatusOK)
+			check(true)
+			set("id-reclaim-rate-limit", 0, http.StatusBadRequest)
+			set("id-reclaim-rate-limit", 17, http.StatusOK)
+			fp := "github.com/tikv/pd/server/config/persistFail"
+			re.NoError(failpoint.Enable(fp, "return(true)"))
+			set("enable-id-reclaim", false, http.StatusBadRequest)
+			re.NoError(failpoint.Disable(fp))
+			check(true)
+			set("enable-id-reclaim", false, http.StatusOK)
+			check(false)
+			set("enable-id-reclaim", true, http.StatusOK)
+
+			if members == 1 {
+				// Recreate the process with default-off startup config; persisted config wins.
+				startup := leader.GetConfig().Clone()
+				startup.Keyspace.EnableIDReclaim = false
+				startup.Keyspace.IDReclaimRateLimit = 10
+				re.NoError(leader.Stop())
+				leader, err = tests.NewTestServer(t.Context(), startup, nil)
+				re.NoError(err)
+				re.NoError(leader.Run())
+				defer func() { re.NoError(leader.Stop()) }()
+				testutil.Eventually(re, func() bool { return leader.GetServer().GetMember().IsServing() })
+			} else {
+				// The new leader reloads persisted config before starting its service.
+				previous := leader
+				re.NoError(previous.ResignLeaderWithRetry())
+				re.NotEmpty(cluster.WaitLeader())
+				leader = cluster.GetLeaderServer()
+				re.NotSame(previous, leader)
+			}
+			check(true)
+			re.Equal(17, leader.GetServer().GetKeyspaceConfig().IDReclaimRateLimit)
+			set("enable-id-reclaim", false, http.StatusOK)
+			check(false)
 		})
 	}
 }

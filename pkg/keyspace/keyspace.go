@@ -115,6 +115,7 @@ type Manager struct {
 	gcBarrierInvalidator atomic.Pointer[func(uint32)]
 	freeIDs              atomic.Pointer[freeIDService]
 	freeIDLifecycleMu    sync.Mutex
+	freeIDStore          *freeIDLeaderStore // Protected by freeIDLifecycleMu; nil outside leadership.
 }
 
 // SetGCBarrierInvalidator installs the GC observation lifecycle callback.

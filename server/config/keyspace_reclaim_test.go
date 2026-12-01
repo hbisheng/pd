@@ -26,7 +26,7 @@ func TestKeyspaceIDReclaimConfiguration(t *testing.T) {
 	require.NoError(t, cfg.Adjust(nil, false))
 	c := cfg.Keyspace
 	require.False(t, c.IsIDReclaimEnabled())
-	require.Equal(t, 100, c.GetIDReclaimRateLimit())
+	require.Equal(t, 10, c.GetIDReclaimRateLimit())
 	for _, limit := range []int{0, -1} {
 		copy := c.Clone()
 		copy.IDReclaimRateLimit = limit

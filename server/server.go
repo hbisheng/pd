@@ -1287,23 +1287,25 @@ func (s *Server) UpdateKeyspaceConfig(newCfg *config.KeyspaceConfig) {
 }
 
 func (s *Server) setKeyspaceConfigInner(oldCfg, newCfg *config.KeyspaceConfig, updateKeyspaceManager bool) error {
-	if oldCfg.EnableIDReclaim != newCfg.EnableIDReclaim || newCfg.EnableIDReclaim &&
-		oldCfg.GetIDReclaimRateLimit() != newCfg.GetIDReclaimRateLimit() {
-		return errors.New("keyspace ID reclamation settings require restarting PD")
-	}
 	if err := newCfg.Validate(); err != nil {
 		return err
 	}
 
-	if !s.persistOptions.CASKeyspaceConfig(oldCfg, newCfg) {
-		return errors.New("update keyspace config failed, because the keyspace config has been changed by other process, please retry")
-	}
-	if err := s.persistOptions.Persist(s.storage); err != nil {
-		s.persistOptions.SetKeyspaceConfig(oldCfg)
-		log.Error("failed to update keyspace config",
-			zap.Reflect("new", newCfg),
-			zap.Reflect("old", oldCfg),
-			errs.ZapError(err))
+	// Keep service changes behind the existing persistence/rollback path.
+	if err := s.keyspaceManager.UpdateFreeIDService(newCfg, func() error {
+		if !s.persistOptions.CASKeyspaceConfig(oldCfg, newCfg) {
+			return errors.New("update keyspace config failed, because the keyspace config has been changed by other process, please retry")
+		}
+		if err := s.persistOptions.Persist(s.storage); err != nil {
+			s.persistOptions.SetKeyspaceConfig(oldCfg)
+			log.Error("failed to update keyspace config",
+				zap.Reflect("new", newCfg),
+				zap.Reflect("old", oldCfg),
+				errs.ZapError(err))
+			return err
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	if updateKeyspaceManager {
@@ -2320,14 +2322,7 @@ func (s *Server) loadKeyspaceConfig() {
 	if s.keyspaceManager == nil {
 		return
 	}
-	cfg := s.persistOptions.GetKeyspaceConfig().Clone()
-	// Reclamation is a startup-only opt-in. Persisted settings from an earlier run
-	// must not override the operator's current startup configuration.
-	startup := &s.cfg.Keyspace
-	cfg.EnableIDReclaim = startup.EnableIDReclaim
-	cfg.IDReclaimRateLimit = startup.IDReclaimRateLimit
-	s.persistOptions.SetKeyspaceConfig(cfg)
-	s.keyspaceManager.UpdateConfig(cfg)
+	s.keyspaceManager.UpdateConfig(s.persistOptions.GetKeyspaceConfig())
 }
 
 func (s *Server) loadRateLimitConfig() {

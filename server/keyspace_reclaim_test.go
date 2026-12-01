@@ -15,38 +15,56 @@
 package server
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/pingcap/failpoint"
+
 	"github.com/tikv/pd/pkg/keyspace"
+	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/server/config"
 )
 
-func TestKeyspaceIDReclaimRequiresStartupConfiguration(t *testing.T) {
+func TestKeyspaceIDReclaimConfigPersistence(t *testing.T) {
 	cfg := config.NewConfig()
 	require.NoError(t, cfg.Adjust(nil, false))
-	old := cfg.Keyspace.Clone()
-	changed := old.Clone()
-	changed.EnableIDReclaim = true
-	s := &Server{}
-	require.ErrorContains(t, s.setKeyspaceConfigInner(old, changed, false), "restarting PD")
-	active := changed.Clone()
-	changed.IDReclaimRateLimit = 37
-	require.ErrorContains(t, s.setKeyspaceConfigInner(active, changed, false), "restarting PD")
-	// Startup configuration wins over persisted settings from the previous run.
-	s.cfg = cfg
-	s.persistOptions = config.NewPersistOptions(cfg)
-	s.keyspaceManager = keyspace.NewKeyspaceManager(context.Background(), nil, nil, nil, old, nil, nil)
+	s := &Server{cfg: cfg, persistOptions: config.NewPersistOptions(cfg), storage: storage.NewStorageWithMemoryBackend()}
+	s.keyspaceManager = keyspace.NewKeyspaceManager(t.Context(), nil, nil, nil, &cfg.Keyspace, nil, nil)
+	require.NoError(t, s.persistOptions.Persist(s.storage))
 	for _, enabled := range []bool{true, false} {
-		s.cfg.Keyspace.EnableIDReclaim = enabled
-		s.cfg.Keyspace.IDReclaimRateLimit = 37
-		stale := old.Clone()
-		stale.EnableIDReclaim = !enabled
-		s.persistOptions.SetKeyspaceConfig(stale)
+		old := s.persistOptions.GetKeyspaceConfig()
+		next := old.Clone()
+		next.EnableIDReclaim = enabled
+		next.IDReclaimRateLimit = 17
+
+		// The existing failed-save path restores the effective config.
+		fp := "github.com/tikv/pd/server/config/persistFail"
+		require.NoError(t, failpoint.Enable(fp, "return(true)"))
+		err := s.SetKeyspaceConfig(old, next)
+		require.NoError(t, failpoint.Disable(fp))
+		require.ErrorContains(t, err, "fail to persist")
+		require.Same(t, old, s.persistOptions.GetKeyspaceConfig())
+		persisted := config.NewPersistOptions(cfg)
+		require.NoError(t, persisted.Reload(s.storage))
+		require.Equal(t, old, persisted.GetKeyspaceConfig())
+
+		require.NoError(t, s.SetKeyspaceConfig(old, next))
+		require.Same(t, next, s.persistOptions.GetKeyspaceConfig())
+		require.NoError(t, persisted.Reload(s.storage))
+		require.Equal(t, next, persisted.GetKeyspaceConfig())
+		// Reload must keep the persisted setting even if startup values differ.
+		s.cfg.Keyspace.EnableIDReclaim = !enabled
+		s.cfg.Keyspace.IDReclaimRateLimit = 1
 		s.loadKeyspaceConfig()
-		require.Equal(t, enabled, s.persistOptions.GetKeyspaceConfig().EnableIDReclaim)
-		require.Equal(t, 37, s.persistOptions.GetKeyspaceConfig().IDReclaimRateLimit)
+		require.Equal(t, next, s.GetKeyspaceConfig())
+	}
+	old := s.persistOptions.GetKeyspaceConfig()
+	for _, limit := range []int{0, -1} {
+		next := old.Clone()
+		next.EnableIDReclaim = true
+		next.IDReclaimRateLimit = limit
+		require.ErrorContains(t, s.SetKeyspaceConfig(old, next), "rate limit must be positive")
+		require.Same(t, old, s.persistOptions.GetKeyspaceConfig())
 	}
 }
