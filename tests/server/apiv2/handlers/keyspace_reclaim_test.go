@@ -39,65 +39,53 @@ import (
 func TestKeyspaceReclaimAPI(t *testing.T) {
 	require.NoError(t, failpoint.Enable("github.com/tikv/pd/pkg/keyspace/skipSplitRegion", "return(true)"))
 	t.Cleanup(func() { require.NoError(t, failpoint.Disable("github.com/tikv/pd/pkg/keyspace/skipSplitRegion")) })
-	for _, enabled := range []bool{false, true} {
-		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
-			ctx := t.Context()
-			cluster, err := tests.NewTestCluster(ctx, 1, func(cfg *config.Config, _ string) {
-				cfg.Keyspace.EnableIDReclaim = enabled
-				cfg.PDServerCfg.KeyType = "txn"
-			})
+	ctx := t.Context()
+	cluster, err := tests.NewTestCluster(ctx, 1, func(cfg *config.Config, _ string) {
+		cfg.Keyspace.EnableIDReclaim = true
+		cfg.PDServerCfg.KeyType = "txn"
+	})
+	require.NoError(t, err)
+	defer cluster.Destroy()
+	require.NoError(t, cluster.RunInitialServers())
+	require.NotEmpty(t, cluster.WaitLeader())
+	leader := cluster.GetLeaderServer()
+	require.NoError(t, leader.BootstrapCluster())
+	manager := leader.GetKeyspaceManager()
+	testutil.Eventually(require.New(t), func() bool {
+		_, err := manager.RequestKeyspaceReclaim(ctx, 511)
+		return err == nil
+	})
+	ids := make([]uint32, 0, 2)
+	for _, name := range []string{"deleted-a", "deleted-b"} {
+		meta, err := manager.CreateKeyspace(&keyspace.CreateKeyspaceRequest{Name: name, CreateTime: 1})
+		require.NoError(t, err)
+		ids = append(ids, meta.GetId())
+		for _, state := range []keyspacepb.KeyspaceState{keyspacepb.KeyspaceState_DISABLED, keyspacepb.KeyspaceState_ARCHIVED, keyspacepb.KeyspaceState_TOMBSTONE} {
+			_, err = manager.UpdateKeyspaceStateByID(meta.GetId(), state, 2)
 			require.NoError(t, err)
-			defer cluster.Destroy()
-			require.NoError(t, cluster.RunInitialServers())
-			require.NotEmpty(t, cluster.WaitLeader())
-			leader := cluster.GetLeaderServer()
-			require.NoError(t, leader.BootstrapCluster())
-			manager := leader.GetKeyspaceManager()
-			if enabled {
-				testutil.Eventually(require.New(t), func() bool {
-					_, err := manager.RequestKeyspaceReclaim(ctx, 511)
-					return err == nil
-				})
-			}
-			ids := make([]uint32, 0, 2)
-			for _, name := range []string{"deleted-a", "deleted-b"} {
-				meta, err := manager.CreateKeyspace(&keyspace.CreateKeyspaceRequest{Name: name, CreateTime: 1})
-				require.NoError(t, err)
-				ids = append(ids, meta.GetId())
-				for _, state := range []keyspacepb.KeyspaceState{keyspacepb.KeyspaceState_DISABLED, keyspacepb.KeyspaceState_ARCHIVED, keyspacepb.KeyspaceState_TOMBSTONE} {
-					_, err = manager.UpdateKeyspaceStateByID(meta.GetId(), state, 2)
-					require.NoError(t, err)
-				}
-			}
-			require.Equal(t, ids[0]+1, ids[1])
-			// Supply the merged Region that makes the first ID eligible for reclamation.
-			leader.GetRaftCluster().GetBasicCluster().PutRegion(core.NewRegionInfo(&metapb.Region{
-				Id: 100, StartKey: keyspace.MakeRegionBound(ids[0]).TxnLeftBound,
-				EndKey: keyspace.MakeRegionBound(ids[1]).TxnRightBound,
-			}, nil))
-			client := &http.Client{Timeout: 10 * time.Second}
-			url := fmt.Sprintf("%s/pd/api/v2/keyspaces/id/%d/reclaim", leader.GetAddr(), ids[0])
-			resp, err := client.Post(url, "application/json", nil)
-			require.NoError(t, err)
-			defer resp.Body.Close()
-			if !enabled {
-				require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
-				_, err = manager.LoadKeyspace("deleted-a")
-				require.NoError(t, err)
-				return
-			}
-			require.Equal(t, http.StatusOK, resp.StatusCode)
-			var result struct {
-				Reclaimed bool `json:"reclaimed"`
-			}
-			require.NoError(t, json.NewDecoder(resp.Body).Decode(&result))
-			require.True(t, result.Reclaimed)
-			_, err = manager.LoadKeyspace("deleted-a")
-			require.Error(t, err)
-			_, err = manager.LoadKeyspace("deleted-b")
-			require.NoError(t, err)
-		})
+		}
 	}
+	require.Equal(t, ids[0]+1, ids[1])
+	// Supply the merged Region that makes the first ID eligible for reclamation.
+	leader.GetRaftCluster().GetBasicCluster().PutRegion(core.NewRegionInfo(&metapb.Region{
+		Id: 100, StartKey: keyspace.MakeRegionBound(ids[0]).TxnLeftBound,
+		EndKey: keyspace.MakeRegionBound(ids[1]).TxnRightBound,
+	}, nil))
+	client := &http.Client{Timeout: 10 * time.Second}
+	url := fmt.Sprintf("%s/pd/api/v2/keyspaces/id/%d/reclaim", leader.GetAddr(), ids[0])
+	resp, err := client.Post(url, "application/json", nil)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var result struct {
+		Reclaimed bool `json:"reclaimed"`
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&result))
+	require.True(t, result.Reclaimed)
+	_, err = manager.LoadKeyspace("deleted-a")
+	require.Error(t, err)
+	_, err = manager.LoadKeyspace("deleted-b")
+	require.NoError(t, err)
 }
 
 func TestKeyspaceReclaimDynamicConfigAPI(t *testing.T) {
@@ -139,7 +127,12 @@ func TestKeyspaceReclaimDynamicConfigAPI(t *testing.T) {
 					})
 				}
 				post("/pd/api/v2/keyspaces/id/511/reclaim", nil, status)
-				re.Equal(enabled, leader.GetServer().GetKeyspaceConfig().EnableIDReclaim)
+				current := leader.GetServer().GetKeyspaceConfig()
+				re.Equal(enabled, current.EnableIDReclaim)
+				// Check durable state too, including immediately after a failed save.
+				persisted := config.NewPersistOptions(leader.GetConfig())
+				re.NoError(persisted.Reload(leader.GetServer().GetStorage()))
+				re.Equal(current, persisted.GetKeyspaceConfig())
 			}
 			check(false)
 			fp := "github.com/tikv/pd/server/config/persistFail"

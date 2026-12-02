@@ -55,20 +55,6 @@ func newReclaimServiceFixture(t *testing.T) (*Manager, *mockcluster.Cluster, kv.
 	return m, cluster, store.Base
 }
 
-func reclaimForReuse(t *testing.T, m *Manager, cluster *mockcluster.Cluster) {
-	t.Helper()
-	const first, last uint32 = 42, 43
-	for id := first; id <= last; id++ {
-		seedReclaimMeta(t, m, id, keyspacepb.KeyspaceState_TOMBSTONE)
-	}
-	cluster.PutRegion(reclaimRegion(first, last))
-	for id := first; id < last; id++ {
-		ok, err := m.RequestKeyspaceReclaim(m.ctx, id)
-		require.NoError(t, err)
-		require.True(t, ok)
-	}
-}
-
 func TestIDReclaimDisabledHasNoStorageEffects(t *testing.T) {
 	m, _, _, _ := newReclaimFixture(t)
 	m.config = &config.KeyspaceConfig{}
@@ -90,23 +76,6 @@ func TestIDReclaimDisabledHasNoStorageEffects(t *testing.T) {
 	keys, _, err := store.LoadRange(keyspaceFreePrefix(), keyspaceFreePrefix()+"~", 1)
 	require.NoError(t, err)
 	require.Empty(t, keys)
-}
-
-func TestReclaimServiceKeepsCreateOnIncreasingAllocator(t *testing.T) {
-	m, cluster, _ := newReclaimServiceFixture(t)
-	reclaimForReuse(t, m, cluster)
-	require.NoError(t, failpoint.Enable("github.com/tikv/pd/pkg/keyspace/skipSplitRegion", "return(true)"))
-	t.Cleanup(func() { require.NoError(t, failpoint.Disable("github.com/tikv/pd/pkg/keyspace/skipSplitRegion")) })
-	meta, err := m.CreateKeyspace(&CreateKeyspaceRequest{Name: "after-reclaim", CreateTime: 10})
-	require.NoError(t, err)
-	require.Equal(t, uint32(1), meta.GetId())
-	id, free := m.freeIDService.Load().bitmap.candidates().Next()
-	require.True(t, free)
-	require.Equal(t, uint32(42), id)
-	// Explicit-ID Create must leave the free pool to its allocator.
-	id = 42
-	_, err = m.CreateKeyspaceByID(&CreateKeyspaceByIDRequest{ID: &id, Name: "bypass", CreateTime: 10})
-	require.ErrorContains(t, err, "must be claimed")
 }
 
 func TestReclaimServiceRejectsOldLeader(t *testing.T) {
@@ -155,7 +124,12 @@ func (txn *freeIDReadTxn) Load(key string) (string, error) {
 
 func TestReclaimServiceChecksFreeBitsOnlyForExplicitIDs(t *testing.T) {
 	m, cluster, backend := newReclaimServiceFixture(t)
-	reclaimForReuse(t, m, cluster)
+	seedReclaimMeta(t, m, 42, keyspacepb.KeyspaceState_TOMBSTONE)
+	seedReclaimMeta(t, m, 43, keyspacepb.KeyspaceState_TOMBSTONE)
+	cluster.PutRegion(reclaimRegion(42, 43))
+	reclaimed, err := m.RequestKeyspaceReclaim(m.ctx, 42)
+	require.NoError(t, err)
+	require.True(t, reclaimed)
 	counted := &freeIDReadStore{Base: backend}
 	m.store.(*endpoint.StorageEndpoint).Base = counted
 	require.NoError(t, failpoint.Enable("github.com/tikv/pd/pkg/keyspace/skipSplitRegion", "return(true)"))
@@ -165,7 +139,9 @@ func TestReclaimServiceChecksFreeBitsOnlyForExplicitIDs(t *testing.T) {
 	require.Equal(t, uint32(1), meta.GetId())
 	require.Zero(t, counted.reads, "fresh allocation must not read the free bitmap")
 
-	id := uint32(42)
+	id, free := m.freeIDService.Load().bitmap.candidates().Next()
+	require.True(t, free)
+	require.Equal(t, uint32(42), id, "ordinary Create must leave the free pool unchanged")
 	_, err = m.CreateKeyspaceByID(&CreateKeyspaceByIDRequest{ID: &id, Name: "bypass", CreateTime: 10})
 	require.ErrorContains(t, err, "free keyspace IDs must be claimed")
 	require.Equal(t, 1, counted.reads)
