@@ -38,7 +38,9 @@ type bitmapTestStore struct {
 	loseReply     bool
 	delayCommit   bool
 	pendingCommit func() error
+	afterCommit   func()
 	afterRead     func()
+	beforeRead    func() error
 	lastRead      []kv.RawTxnOp
 }
 
@@ -51,6 +53,16 @@ func (s *bitmapTestStore) CreateRawTxnWithContext(ctx context.Context) kv.RawTxn
 	return &bitmapTestTxn{RawTxn: s.freeIDBitmapStore.CreateRawTxnWithContext(ctx), store: s}
 }
 
+func (txn *bitmapTestTxn) If(conditions ...kv.RawTxnCondition) kv.RawTxn {
+	txn.RawTxn = txn.RawTxn.If(conditions...)
+	return txn
+}
+
+func (txn *bitmapTestTxn) Else(ops ...kv.RawTxnOp) kv.RawTxn {
+	txn.RawTxn = txn.RawTxn.Else(ops...)
+	return txn
+}
+
 func (txn *bitmapTestTxn) Then(ops ...kv.RawTxnOp) kv.RawTxn {
 	txn.RawTxn = txn.RawTxn.Then(ops...)
 	txn.store.lastRead = ops
@@ -59,6 +71,11 @@ func (txn *bitmapTestTxn) Then(ops ...kv.RawTxnOp) kv.RawTxn {
 
 func (txn *bitmapTestTxn) Commit() (kv.RawTxnResponse, error) {
 	txn.store.reads++
+	if txn.store.beforeRead != nil {
+		if err := txn.store.beforeRead(); err != nil {
+			return kv.RawTxnResponse{}, err
+		}
+	}
 	if txn.store.failRead {
 		return kv.RawTxnResponse{}, errors.New("injected read failure")
 	}
@@ -85,6 +102,9 @@ func (s *bitmapTestStore) RunInTxnWithConditions(ctx context.Context, conditions
 		})
 	}
 	err := s.freeIDBitmapStore.RunInTxnWithConditions(ctx, conditions, f)
+	if err == nil && s.afterCommit != nil {
+		s.afterCommit()
+	}
 	if err == nil && s.loseReply {
 		return errors.New("injected lost commit response")
 	}
@@ -125,7 +145,7 @@ func TestFreeIDBitmap(t *testing.T) {
 		require.NoError(t, restarted.initialize(ctx))
 		resized, err := newFreeIDBitmap(store, b.prefix, 128)
 		require.NoError(t, err)
-		require.ErrorContains(t, resized.initialize(ctx), "layout differs")
+		require.ErrorIs(t, resized.initialize(ctx), errFreeIDBitmapLayoutMismatch)
 		for _, size := range []int{0, -1, 3, 8192} {
 			_, err := newFreeIDBitmap(store, b.prefix, size)
 			require.Error(t, err)

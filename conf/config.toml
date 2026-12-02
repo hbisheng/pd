@@ -237,3 +237,11 @@
 ## Example:
 ## pre-alloc = ["admin", "user1", "user2"]
 # pre-alloc = []
+
+## ID reclamation is experimental and disabled by default. Create continues
+## using increasing IDs. Both settings can be changed through the config API.
+## Disabled reclamation performs no bitmap IO and starts no loader.
+# enable-id-reclaim = false
+## Maximum sustained reclamation attempts per second (positive when enabled).
+## Deferred and failed attempts also count toward the limit.
+# id-reclaim-rate-limit = 10

@@ -892,10 +892,20 @@ func (s *Server) createRaftCluster() error {
 		return nil
 	}
 
-	return s.cluster.Start(s, false)
+	if err := s.cluster.Start(s, false); err != nil {
+		return err
+	}
+	if err := s.keyspaceManager.StartFreeIDService(kv.NewEtcdKVBase(s.client), s.member.GetElectionPath(), s.member.MemberValue()); err != nil {
+		s.cluster.Stop()
+		return err
+	}
+	return nil
 }
 
 func (s *Server) stopRaftCluster() {
+	if s.keyspaceManager != nil {
+		s.keyspaceManager.StopFreeIDService()
+	}
 	failpoint.Inject("raftclusterIsBusy", func() {})
 	s.cluster.Stop()
 }
