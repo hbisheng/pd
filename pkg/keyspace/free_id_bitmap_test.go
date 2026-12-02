@@ -40,6 +40,7 @@ type bitmapTestStore struct {
 	pendingCommit func() error
 	afterCommit   func()
 	afterRead     func()
+	beforeRead    func() error
 	lastRead      []kv.RawTxnOp
 }
 
@@ -70,6 +71,11 @@ func (txn *bitmapTestTxn) Then(ops ...kv.RawTxnOp) kv.RawTxn {
 
 func (txn *bitmapTestTxn) Commit() (kv.RawTxnResponse, error) {
 	txn.store.reads++
+	if txn.store.beforeRead != nil {
+		if err := txn.store.beforeRead(); err != nil {
+			return kv.RawTxnResponse{}, err
+		}
+	}
 	if txn.store.failRead {
 		return kv.RawTxnResponse{}, errors.New("injected read failure")
 	}
@@ -139,7 +145,7 @@ func TestFreeIDBitmap(t *testing.T) {
 		require.NoError(t, restarted.initialize(ctx))
 		resized, err := newFreeIDBitmap(store, b.prefix, 128)
 		require.NoError(t, err)
-		require.ErrorContains(t, resized.initialize(ctx), "layout differs")
+		require.ErrorIs(t, resized.initialize(ctx), errFreeIDBitmapLayoutMismatch)
 		for _, size := range []int{0, -1, 3, 8192} {
 			_, err := newFreeIDBitmap(store, b.prefix, size)
 			require.Error(t, err)

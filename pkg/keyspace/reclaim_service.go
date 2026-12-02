@@ -34,8 +34,9 @@ import (
 
 // Load small numeric ranges at a fixed pace to limit background etcd reads.
 const (
-	freeIDLoadPageBuckets = 64
-	freeIDLoadInterval    = time.Second
+	freeIDLoadPageBuckets   = 64
+	freeIDLoadInterval      = time.Second
+	freeIDInitRetryInterval = 10 * time.Second
 )
 
 type idReclaimConfig interface {
@@ -120,25 +121,32 @@ func (manager *Manager) updateFreeIDServiceLocked() error {
 	return nil
 }
 
-// run initializes the bitmap before admitting requests. Storage failures are
-// retried once per loader interval; disabling the service cancels both phases.
+// run initializes the bitmap before admitting requests. Storage errors retry
+// after 10 seconds; incompatible layouts stop the worker and leave it unready.
+// Cancellation interrupts both the retry wait and normal loading.
 func (s *freeIDService) run() {
 	defer close(s.done)
-	ticker := time.NewTicker(freeIDLoadInterval)
-	defer ticker.Stop()
 	for s.ctx.Err() == nil {
-		if err := s.bitmap.initialize(s.ctx); err == nil {
-			ticker.Stop()
+		err := s.bitmap.initialize(s.ctx)
+		if err == nil {
 			s.ready.Store(true)
 			_ = s.bitmap.runLoader(s.ctx, freeIDLoadPageBuckets, freeIDLoadInterval)
 			return
-		} else if s.ctx.Err() == nil {
-			log.Warn("failed to initialize keyspace ID reclamation bitmap", zap.Error(err))
 		}
+		if s.ctx.Err() != nil {
+			return
+		}
+		if errors.Cause(err) == errFreeIDBitmapLayoutMismatch {
+			log.Error("stopped keyspace ID reclamation initialization: incompatible bitmap layout", zap.Error(err))
+			return
+		}
+		log.Warn("failed to initialize keyspace ID reclamation bitmap; retrying in 10 seconds", zap.Error(err))
+		timer := time.NewTimer(freeIDInitRetryInterval)
 		select {
 		case <-s.ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
 }

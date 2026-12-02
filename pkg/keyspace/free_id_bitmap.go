@@ -70,6 +70,9 @@ import (
 // Bucket width is persisted by initialize and must stay fixed for that index.
 const defaultFreeIDBucketBytes = 64
 
+// A stored layout mismatch requires operator intervention, not a storage retry.
+var errFreeIDBitmapLayoutMismatch = errors.New("incompatible free ID bitmap layout")
+
 type freeIDBitmapStore interface {
 	kv.RawTxnWithContextCapable
 	kv.ConditionalTxnRunner
@@ -162,8 +165,11 @@ func (b *freeIDBitmap) initialize(ctx context.Context) error {
 		return err
 	}
 	if !resp.Succeeded {
-		if len(resp.Responses) != 1 || len(resp.Responses[0].KeyValuePairs) != 1 || resp.Responses[0].KeyValuePairs[0].Value != layout {
-			return errors.New("free ID bitmap layout differs from configured bucket size")
+		if len(resp.Responses) != 1 || len(resp.Responses[0].KeyValuePairs) != 1 {
+			return errors.Errorf("missing or invalid free ID bitmap layout response at %q", key)
+		}
+		if stored := resp.Responses[0].KeyValuePairs[0].Value; stored != layout {
+			return errors.Annotatef(errFreeIDBitmapLayoutMismatch, "at %q: expected %q, got %q", key, layout, stored)
 		}
 	}
 	b.initialized = true
