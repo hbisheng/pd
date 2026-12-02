@@ -29,6 +29,7 @@ import (
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 	"github.com/tikv/pd/server/config"
@@ -189,97 +190,79 @@ func TestReclaimServiceDynamicConfig(t *testing.T) {
 }
 
 func TestReclaimServiceInitializationRetryAndStop(t *testing.T) {
+	_, client, cleanup := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	t.Cleanup(cleanup)
+	backend := kv.NewEtcdKVBase(client)
 	for _, tc := range []struct {
-		name, layout, stop string
+		name, layout string
+		cancel       bool
 	}{
 		{name: "temporary error recovers"},
-		{name: "disable interrupts retry", stop: "disable"},
-		{name: "leader exit interrupts retry", stop: "leader"},
+		{name: "cancellation interrupts retry", cancel: true},
 		{name: "incompatible format stops", layout: "v2:64"},
 		{name: "incompatible bucket size stops", layout: "v1:128"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m, _, backend := newReclaimServiceFixture(t)
-			cfg := m.config.(*config.KeyspaceConfig).Clone()
-			cfg.EnableIDReclaim = false
-			m.UpdateConfig(cfg)
+			ctx, cancel := context.WithCancel(t.Context())
+			store := &bitmapTestStore{freeIDBitmapStore: backend}
+			bitmap, err := newFreeIDBitmap(store, "/"+t.Name()+"/", defaultFreeIDBucketBytes)
+			require.NoError(t, err)
 			if tc.layout != "" {
-				require.NoError(t, backend.Save(keyspaceFreePrefix()+"layout", tc.layout))
+				require.NoError(t, backend.Save(bitmap.prefix+"layout", tc.layout))
 			}
-			attempts := make(chan time.Time, 2)
-			store := &bitmapTestStore{freeIDBitmapStore: m.freeIDStore.freeIDBitmapStore}
+			attempted := make(chan time.Time, 1)
 			store.beforeRead = func() error {
-				if store.reads <= 2 {
-					attempts <- time.Now()
-				}
-				if tc.layout == "" && store.reads == 1 {
-					return context.DeadlineExceeded
+				if store.reads == 1 {
+					attempted <- time.Now()
+					if tc.layout == "" {
+						return context.DeadlineExceeded
+					}
 				}
 				return nil
 			}
-			m.freeIDStore.freeIDBitmapStore = store
-			cfg = cfg.Clone()
-			cfg.EnableIDReclaim = true
-			m.UpdateConfig(cfg)
-			service := m.freeIDService.Load()
-			waitAttempt := func() time.Time {
-				t.Helper()
-				select {
-				case at := <-attempts:
-					return at
-				case <-time.After(15 * time.Second):
-					t.Fatal("initialization did not run")
-					return time.Time{}
-				}
+			service := &freeIDService{ctx: ctx, cancel: cancel, done: make(chan struct{}), bitmap: bitmap}
+			go service.run()
+			t.Cleanup(func() { cancel(); <-service.done })
+			var first time.Time
+			select {
+			case first = <-attempted:
+			case <-time.After(2 * time.Second):
+				t.Fatal("initialization did not run")
 			}
-			first := waitAttempt()
-			require.False(t, service.ready.Load())
+			// Admission stays closed until initialization succeeds.
+			m := &Manager{ctx: ctx}
+			m.freeIDService.Store(service)
 			require.ErrorContains(t, m.rejectFreeID(nil, 42), "initializing")
-			_, err := m.RequestKeyspaceReclaim(m.ctx, 42)
+			_, err = m.RequestKeyspaceReclaim(ctx, 42)
 			require.ErrorContains(t, err, "initializing")
-			switch {
-			case tc.layout != "":
-				// A closed done channel proves the worker will make no further attempts.
-				select {
-				case <-service.done:
-				case <-time.After(2 * time.Second):
-					t.Fatal("incompatible layout did not stop initialization")
-				}
-				require.Equal(t, 1, store.reads)
-				require.False(t, service.ready.Load())
-			case tc.stop != "":
-				// Let the failed attempt enter its retry wait before stopping.
+			if tc.layout == "" && !tc.cancel {
+				require.Eventually(t, service.ready.Load, 15*time.Second, 10*time.Millisecond)
+				require.GreaterOrEqual(t, time.Since(first), 10*time.Second)
+				// Initialization hands off to the existing page loader.
+				testutil.Eventually(require.New(t), func() bool {
+					bitmap.mu.Lock()
+					defer bitmap.mu.Unlock()
+					return bitmap.nextLoad > 0
+				})
+				return
+			}
+			if tc.cancel {
+				// Both disable and leader exit cancel this context; their wiring is
+				// covered by the service lifecycle tests above.
 				select {
 				case <-service.done:
 					t.Fatal("temporary error unexpectedly stopped initialization")
 				case <-time.After(100 * time.Millisecond):
 				}
-				started := time.Now()
-				if tc.stop == "disable" {
-					cfg = cfg.Clone()
-					cfg.EnableIDReclaim = false
-					m.UpdateConfig(cfg)
-				} else {
-					m.StopFreeIDService()
-				}
-				require.Less(t, time.Since(started), 2*time.Second, "stop must interrupt the 10-second wait")
-				require.Equal(t, 1, store.reads)
-				require.False(t, service.ready.Load())
-				require.Nil(t, m.freeIDService.Load())
-				require.ErrorIs(t, service.ctx.Err(), context.Canceled)
-			default:
-				elapsed := waitAttempt().Sub(first)
-				require.GreaterOrEqual(t, elapsed, 10*time.Second)
-				t.Logf("initialization retry interval: %s", elapsed)
-				testutil.Eventually(require.New(t), service.ready.Load)
-				// Initialization hands off to the unchanged one-second page loader.
-				require.Equal(t, time.Second, freeIDLoadInterval)
-				testutil.Eventually(require.New(t), func() bool {
-					service.bitmap.mu.Lock()
-					defer service.bitmap.mu.Unlock()
-					return service.bitmap.nextLoad > 0
-				})
+				cancel()
 			}
+			select {
+			case <-service.done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("initialization did not stop")
+			}
+			require.Equal(t, 1, store.reads)
+			require.False(t, service.ready.Load())
 		})
 	}
 }

@@ -15,10 +15,8 @@
 package handlers
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"testing"
 	"time"
@@ -73,14 +71,11 @@ func TestKeyspaceReclaimAPI(t *testing.T) {
 	}, nil))
 	client := &http.Client{Timeout: 10 * time.Second}
 	url := fmt.Sprintf("%s/pd/api/v2/keyspaces/id/%d/reclaim", leader.GetAddr(), ids[0])
-	resp, err := client.Post(url, "application/json", nil)
-	require.NoError(t, err)
-	defer resp.Body.Close()
-	require.Equal(t, http.StatusOK, resp.StatusCode)
 	var result struct {
 		Reclaimed bool `json:"reclaimed"`
 	}
-	require.NoError(t, json.NewDecoder(resp.Body).Decode(&result))
+	re := require.New(t)
+	re.NoError(testutil.CheckPostJSON(client, url, nil, testutil.StatusOK(re), testutil.ExtractJSON(re, &result)))
 	require.True(t, result.Reclaimed)
 	_, err = manager.LoadKeyspace("deleted-a")
 	require.Error(t, err)
@@ -100,20 +95,11 @@ func TestKeyspaceReclaimDynamicConfigAPI(t *testing.T) {
 			leader := cluster.GetLeaderServer()
 			re.NoError(leader.BootstrapCluster())
 			client := &http.Client{Timeout: 10 * time.Second}
-			post := func(path string, body []byte, status int) {
-				t.Helper()
-				resp, err := client.Post(leader.GetAddr()+path, "application/json", bytes.NewReader(body))
-				re.NoError(err)
-				content, err := io.ReadAll(resp.Body)
-				re.NoError(resp.Body.Close())
-				re.NoError(err)
-				re.Equal(status, resp.StatusCode, string(content))
-			}
 			set := func(name string, value any, status int) {
 				t.Helper()
 				body, err := json.Marshal(map[string]any{"keyspace." + name: value})
 				re.NoError(err)
-				post("/pd/api/v1/config", body, status)
+				re.NoError(testutil.CheckPostJSON(client, leader.GetAddr()+"/pd/api/v1/config", body, testutil.Status(re, status)))
 			}
 			// A bucket-end ID exercises admission without needing a Region layout.
 			check := func(enabled bool) {
@@ -126,7 +112,7 @@ func TestKeyspaceReclaimDynamicConfigAPI(t *testing.T) {
 						return err == nil
 					})
 				}
-				post("/pd/api/v2/keyspaces/id/511/reclaim", nil, status)
+				re.NoError(testutil.CheckPostJSON(client, leader.GetAddr()+"/pd/api/v2/keyspaces/id/511/reclaim", nil, testutil.Status(re, status)))
 				current := leader.GetServer().GetKeyspaceConfig()
 				re.Equal(enabled, current.EnableIDReclaim)
 				// Check durable state too, including immediately after a failed save.
